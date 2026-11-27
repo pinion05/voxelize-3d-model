@@ -114,7 +114,7 @@ python3 $V/compare.py --orig 모델.glb --voxel 모델_voxel.glb --out 캡처폴
 - `--lang ko|en`(이미지 속 글자), `--mat pbr`(원본을 원래 재질로), `--hide A,B`(원본에서 감길 오브젝트 — 기본은 아카이브의 `removed_plate_objects`).
 - 원본은 복셀화 때와 같은 배율(`--size-m`)로 맞춰 그린다. 받침은 복셀에서 뺐으니 원본에서도 뺀다.
 - `--vertical`: 숏폼·릴스용 **9:16 세로 배치**(위 = 원본, 아래 = 복셀). `sheet`는 각도마다 세로 스틸 `vertical_*.png`(1620×2880),
-  `mp4`는 1080×1920 세로 턴테이블 H.264 MP4(`--mp4-fps` 기본 30, `--gif-frames`장이 한 바퀴 — 180장 = 6초).
+  `mp4`는 1080×1920 세로 턴테이블 H.264 MP4(`--mp4-fps` 기본 30, `--gif-frames`장이 한 바퀴 — 180장 = 6초, 프레임당 약 3초라 8.5분).
 - 필요: `playwright`(python) + Chrome/Chromium, GIF·MP4엔 ffmpeg. 없는 출력은 건너뛰고 알린다. 포르쉐 128³ 기준 5장 + GIF 약 2분.
 - three.js·Pretendard는 CDN에서 받는다. 리소스 로드가 실패하면(`net::ERR_*`) 10초 안에 알아채고 3번 다시 로드한다 —
   기다리기만 하면 240초를 통째로 날린다(실측).
