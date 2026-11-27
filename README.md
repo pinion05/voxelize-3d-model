@@ -146,8 +146,11 @@ $V/voxelize.sh 모델.glb --out ~/out --name mymodel --size-m 4.0 --text 9
 $V/voxelize.sh 모델.glb --out ~/out --name mymodel --map-only
 $V/voxelize.sh --from-map ~/out/mymodel_voxel.npz --text 9
 
-# 원본 ↔ 복셀 비교 캡처 (playwright + Chrome, GIF엔 ffmpeg)
+# 원본 ↔ 복셀 비교 캡처 (playwright + Chrome, GIF·MP4엔 ffmpeg)
 python3 $V/compare.py --orig 모델.glb --voxel ~/out/mymodel_voxel.glb --out ~/out/compare
+
+# 숏폼·릴스용 9:16 세로 — 위 = 원본, 아래 = 복셀. 세로 턴테이블 MP4(180장 = 6초) + 각도별 세로 스틸
+python3 $V/compare.py --orig 모델.glb --voxel ~/out/mymodel_voxel.glb --out ~/out/short --shots mp4,sheet --vertical --gif-frames 180
 ```
 
 에이전트 스킬로 쓰면 "이 모델 복셀로 바꿔줘", "복셀 텍스트로 뽑아줘" 같은 말에 [SKILL.md](SKILL.md)가 자동으로 불린다.
@@ -298,6 +301,7 @@ V=~/.agents/skills/voxelize-3d-model/scripts
 $V/voxelize.sh model.glb --out ~/out --name mymodel --size-m 4.0 --text 9      # ~25 s at 128
 $V/voxelize.sh --from-map ~/out/mymodel_voxel.npz --text 9                     # re-derive, no Blender, 1–2 s
 python3 $V/compare.py --orig model.glb --voxel ~/out/mymodel_voxel.glb --out ~/out/compare
+python3 $V/compare.py --orig model.glb --voxel ~/out/mymodel_voxel.glb --out ~/out/short --shots mp4,sheet --vertical   # 9:16 for Shorts/Reels
 ```
 
 Requires bash, Python 3 + numpy and Blender 4.2 (auto-downloaded to `~/.cache/blender/` on Linux x64).

@@ -10,6 +10,9 @@ shot   : sheet   compare_front.png · compare_side.png · compare_rear.png  — 
          gif     compare_turntable.gif   원본 | 복셀 회전 (ffmpeg 필요)
          ladder resolutions.png     복셀 여러 개를 같은 카메라로
          viewer  viewer.png         three.js 뷰어(viewer.html) 스크린샷 (--viewer-html 로 파일 지정)
+         mp4     compare_turntable.mp4  원본 | 복셀 회전 MP4 (1080p30, ffmpeg 필요)
+--vertical  을 주면 숏폼·릴스용 9:16 세로 배치: 위 = 원본, 아래 = 복셀 (1080x1920). pair·sheet 는 세로 스틸(vertical_*.png),
+            mp4 는 세로 턴테이블이 된다.
 원본은 기본적으로 복셀과 같은 재질 파라미터(비금속·무광)로 그린다 — 색·법선·투명도는 원본 것. 차이는 형태와 색뿐이다.
 원본에서 감춘 오브젝트는 복셀 아카이브(<name>_voxel.npz)의 removed_plate_objects 에서 읽는다 (--hide 로 덮어씀).
 
@@ -87,6 +90,8 @@ def build_models(a, T):
             models[f'res{i}'] = dict(spec, label=T['res'].format(res if res else i + 1), sub=cells)
             ladder.append(f'res{i}')
     shots = [s.strip() for s in a.shots.split(',') if s.strip()]
+    for bad in [x for x in shots if x not in ('sheet', 'pair', 'gif', 'ladder', 'viewer', 'mp4')]:
+        raise SystemExit(f'[compare] 오류: 모르는 shot `{bad}` — sheet, pair, gif, ladder, viewer, mp4')
     if 'ladder' in shots and not ladder:
         log('ladder 건너뜀 — 복셀 GLB 가 1개뿐 (--voxel 에 쉼표로 여러 개)')
         shots.remove('ladder')
@@ -102,8 +107,23 @@ def hdr(fs, sub=False):
     return round(fs * 1.15 + (fs * 0.66 * 1.35 + 3 if sub else 0) + 16)
 
 
-def build_jobs(models, T, shots, ladder):
+def vjob(angle, fs=30, header=60, cell=(1080, 930)):
+    """숏폼용 세로(9:16) 한 장: 위 = 원본, 아래 = 복셀, 같은 카메라. 모델 이름은 칸 안 왼쪽 위, 각도 이름은 머리글."""
+    label, az, el = angle
+    return dict(cell=list(cell), header=header, fs=fs, cellLabels=True,
+                cols=[dict(label=label, az=az, el=el)], rows=[dict(model='orig'), dict(model='vox')])
+
+
+VNAME = ['front3q', 'front', 'side', 'rear3q', 'rear', 'top']
+
+
+def build_jobs(models, T, shots, ladder, vertical=False):
     A = T['angles']
+    if vertical:
+        if 'sheet' in shots:                                                 # 세로: 각도마다 한 장 (앞 3/4 포함)
+            return [(f'vertical_{name}.png', vjob(ang, fs=34)) for name, ang in zip(VNAME, A)]
+        if 'pair' in shots: return [('vertical_front3q.png', vjob(A[0], fs=34))]
+        return []
     rows = [dict(model='orig', label=models['orig']['label'], sub=models['orig']['sub']),
             dict(model='vox', label=models['vox']['label'], sub=models['vox']['sub'])]
     J = []
@@ -177,18 +197,42 @@ def launch(p):
     raise RuntimeError('브라우저를 못 띄움 — Chrome 설치 또는 `playwright install chromium`\n  ' + '\n  '.join(errs))
 
 
-def open_page(browser, server, models, job, dpr):
+READY = "document.title === 'ready' || document.title.startsWith('error')"
+
+
+def wait_ready(page, errors, budget_s=240):
+    """페이지가 준비될 때까지 10초씩 나눠 기다린다. CDN 리소스 로드 실패(net::ERR_*)는 금방 콘솔에 뜨니 그 자리에서 바로 실패시킨다
+       — 기다리기만 하면 240초를 통째로 날린다(실측: net::ERR_SOCKET_NOT_CONNECTED 3건)."""
+    from playwright.sync_api import TimeoutError as PWTimeoutError
+    waited = 0
+    while True:
+        try:
+            page.wait_for_function(READY, timeout=10000)
+            return
+        except PWTimeoutError:
+            waited += 10
+            if any('net::ERR_' in e for e in errors) or waited >= budget_s:      # 파비콘 404 같은 건 무시 — 네트워크 실패만
+                raise
+
+
+def open_page(browser, server, models, job, dpr, attempts=3):
     ctx = browser.new_context(viewport={'width': 1200, 'height': 800}, device_scale_factor=dpr)
     page = ctx.new_page()
     errors = []
     page.on('pageerror', lambda e: errors.append('pageerror: ' + str(e)[:200]))
     page.on('console', lambda m: errors.append('console: ' + m.text[:200]) if m.type == 'error' else None)
-    page.goto(server.page(models, job, dpr))
-    try:
-        page.wait_for_function("document.title === 'ready' || document.title.startsWith('error')", timeout=240000)
-    except Exception:
-        ctx.close()
-        raise RuntimeError('비교 페이지가 240초 안에 준비되지 않음\n  ' + '\n  '.join(errors[:6] or ['(콘솔 오류 없음)']))
+    url = server.page(models, job, dpr)
+    for k in range(attempts):
+        del errors[:]
+        page.goto(url)
+        try:
+            wait_ready(page, errors)
+            break
+        except Exception:
+            if k == attempts - 1:
+                ctx.close()
+                raise RuntimeError(f'비교 페이지가 준비되지 않음 ({attempts}회 재로드)\n  ' + '\n  '.join(errors[:6] or ['(콘솔 오류 없음)']))
+            log(f'페이지 준비 실패({k + 1}/{attempts}) — 다시 로드: ' + (errors[0] if errors else '시간 초과'))
     if page.title() != 'ready':
         ctx.close()
         raise RuntimeError('비교 페이지 오류: ' + page.title()[7:] + ('\n  ' + '\n  '.join(errors[:6]) if errors else ''))
@@ -217,26 +261,37 @@ def shoot(page, job, path):
     return info
 
 
-def make_gif(browser, server, models, a, out):
+def make_turntable(browser, server, models, a, out, mp4=False):
+    """원본 | 복셀 회전 한 바퀴. mp4=False 면 GIF(가로 나열), mp4=True 면 H.264 MP4(세로 배치는 --vertical)."""
     if not shutil.which('ffmpeg'):
-        log('GIF 건너뜀 — ffmpeg 없음')
+        log(('MP4' if mp4 else 'GIF') + ' 건너뜀 — ffmpeg 없음')
         return None
-    n, fps, el = a.gif_frames, 10, 10                                       # 한 바퀴 n장 · fps · 앙각
-    job = dict(cell=[540, 380], header=hdr(24, True), fs=24, axis='cols',
-               cols=[dict(model='orig'), dict(model='vox')], rows=[dict(az=32, el=el)])
+    n, el = a.gif_frames, 10                                                # 한 바퀴 n장 · 앙각
+    if mp4 and a.vertical:
+        fps = max(1, a.mp4_fps)
+        job = vjob(('', 32, el), fs=30, header=0, cell=(1080, 960))         # 1080x1920 정확히
+    else:
+        fps = 10
+        job = dict(cell=[540, 380], header=hdr(24, True), fs=24, axis='cols',
+                   cols=[dict(model='orig'), dict(model='vox')], rows=[dict(az=32, el=el)])
     tmp = tempfile.mkdtemp(prefix='voxcompare-')
     try:
-        ctx, page = open_page(browser, server, models, job, a.gif_dpr)
+        ctx, page = open_page(browser, server, models, job, 1.0 if mp4 else a.gif_dpr)
         info = page.evaluate('j => window.__setJob(j)', job)
         page.set_viewport_size({'width': info['W'], 'height': info['H']})
         for i in range(n):                                   # 마지막+1 장이 첫 장과 겹치지 않게 0..n-1
             page.evaluate('v => window.__renderFrame(v[0], v[1])', [32 + i * 360.0 / n, el])
             page.screenshot(path=os.path.join(tmp, f'f_{i:03d}.png'))
         ctx.close()
-        vf = ('split[a][b];[a]palettegen=max_colors=200:stats_mode=diff[p];'
-              '[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle')
-        r = subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-framerate', str(fps), '-i', os.path.join(tmp, 'f_%03d.png'),
-                           '-vf', vf, '-loop', '0', out], capture_output=True, text=True)
+        if mp4:
+            cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-framerate', str(fps), '-i', os.path.join(tmp, 'f_%03d.png'),
+                   '-c:v', 'libx264', '-preset', 'slow', '-crf', '15', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out]
+        else:
+            vf = ('split[a][b];[a]palettegen=max_colors=200:stats_mode=diff[p];'
+                  '[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle')
+            cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-framerate', str(fps), '-i', os.path.join(tmp, 'f_%03d.png'),
+                   '-vf', vf, '-loop', '0', out]
+        r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0 or not os.path.isfile(out):
             raise RuntimeError('ffmpeg 실패: ' + ' '.join(r.stderr.strip().splitlines()[-2:])[:200])
     finally:
@@ -254,6 +309,8 @@ def main():
     ap.add_argument('--mat', choices=['match', 'pbr'], default='match', help='원본 재질: match=복셀과 같은 파라미터 · pbr=원본 그대로')
     ap.add_argument('--lang', choices=['en', 'ko'], default='en', help='이미지 속 글자 언어')
     ap.add_argument('--viewer-html', help='viewer.html 경로 — shot viewer 에서 찍는다')
+    ap.add_argument('--vertical', action='store_true', help='숏폼·릴스용 9:16 세로 배치 (위 = 원본, 아래 = 복셀)')
+    ap.add_argument('--mp4-fps', type=int, default=30, help='shot mp4 의 프레임레이트 (기본 30) — --gif-frames 장이 한 바퀴')
     ap.add_argument('--dpr', type=float, default=2.0, help='PNG 배율 (기본 2)')
     ap.add_argument('--gif-frames', type=int, default=40, help='GIF 한 바퀴 프레임 수 (기본 40)')
     ap.add_argument('--gif-dpr', type=float, default=1.0, help='GIF 배율 (기본 1.0) — 크면 파일이 무거워진다 (포르쉐 40장: 1.0→2.8MB, 1.2→4.0MB, 1.5→5.5MB)')
@@ -274,7 +331,7 @@ def main():
         models, files, shots, ladder, jobs = {}, {}, ['viewer'], [], []
     else:
         models, files, shots, ladder = build_models(a, T)
-        jobs = build_jobs(models, T, shots, ladder)
+        jobs = build_jobs(models, T, shots, ladder, a.vertical)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -287,12 +344,13 @@ def main():
         browser, which = launch(p)
         log(f'브라우저 {which}' + (f' · 모델 {len(files)}개' if files else ''))
         if jobs:
-            ctx, page = open_page(browser, server, models, jobs[0][1], a.dpr)
+            dpr = min(a.dpr, 1.5) if a.vertical else a.dpr                       # 세로 스틸은 1.5배(1620x2880)로 충분히 크다
+            ctx, page = open_page(browser, server, models, jobs[0][1], dpr)
             for name, job in jobs:
                 path = os.path.join(a.out, name)
                 info = shoot(page, job, path)
                 made.append(path)
-                log(f'{name}  {info["W"]}×{info["H"]}px ×{a.dpr:g}  {os.path.getsize(path) / 1024:.0f}KB')
+                log(f'{name}  {info["W"]}×{info["H"]}px ×{dpr:g}  {os.path.getsize(path) / 1024:.0f}KB')
             ctx.close()
         failed = None
         if 'viewer' in shots:
@@ -302,7 +360,7 @@ def main():
             log(f'viewer.png  {os.path.getsize(path) / 1024:.0f}KB')
         if 'gif' in shots:
             try:
-                path = make_gif(browser, server, models, a, os.path.join(a.out, 'compare_turntable.gif'))
+                path = make_turntable(browser, server, models, a, os.path.join(a.out, "compare_turntable.gif"))
             except RuntimeError as e:                      # GIF 만들기가 실패해도 PNG 는 살린다 — 종료 코드로 알린다
                 path, failed = None, str(e)
             if path:
@@ -310,6 +368,16 @@ def main():
                 log(f'compare_turntable.gif  {a.gif_frames}장 ×{a.gif_dpr:g}  {os.path.getsize(path) / 1024:.0f}KB')
             elif failed:
                 log('GIF 실패:', failed)
+        if 'mp4' in shots:
+            try:
+                path = make_turntable(browser, server, models, a, os.path.join(a.out, 'compare_turntable.mp4'), mp4=True)
+            except RuntimeError as e:
+                path, failed = None, str(e)
+            if path:
+                made.append(path)
+                log(f"compare_turntable.mp4  {a.gif_frames}장 · {max(1, a.mp4_fps)}fps · 한 바퀴 {a.gif_frames / max(1, a.mp4_fps):.1f}초  {os.path.getsize(path) / 1024:.0f}KB")
+            elif failed:
+                log('MP4 실패:', failed)
         browser.close()
     log(f'완료 {len(made)}개, {time.time() - t:.1f}s → {os.path.abspath(a.out)}')
     if failed:
