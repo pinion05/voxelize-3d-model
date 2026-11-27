@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>loading</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;
+    background:radial-gradient(1400px 900px at 50% 28%, #2e3540 0%, #171b21 60%, #0b0d10 100%);}
+  #app{position:fixed;inset:0}
+  .hud{position:fixed;left:18px;top:16px;color:#d5dce4;font:600 15px/1.5 system-ui,-apple-system,sans-serif;
+       text-shadow:0 1px 3px #0009;user-select:none;pointer-events:none}
+  .hud small{display:block;color:#94a0ae;font-weight:400;font-size:12.5px}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div class="hud">porsche — voxel
+  <small>드래그 회전 · 휠 줌 · 솔리드 143,991 · 서피스 19,533 복셀 · 30,366면 · 57×128×50</small>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+
+const app = document.getElementById('app');
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true, preserveDrawingBuffer:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.VSMShadowMap;            // 부드러운 그림자
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(38, innerWidth/innerHeight, 0.01, 500);
+camera.position.set(1, 0.6, 1.2);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.8;
+controls.maxPolarAngle = Math.PI * 0.52;
+renderer.domElement.addEventListener('pointerdown', () => controls.autoRotate = false, {once:true});
+
+// 환경광(IBL): 방 안의 빛이 표면에 부드럽게 반사
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.45;
+
+// 키 라이트 + VSM 소프트 섀도우
+const key = new THREE.DirectionalLight(0xfff1dd, 1.9);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.bias = -0.0002;
+key.shadow.radius = 12;
+key.shadow.blurSamples = 24;
+scene.add(key);
+const rim = new THREE.DirectionalLight(0x9fb6ff, 0.6);
+scene.add(rim);
+scene.add(new THREE.AmbientLight(0x404850, 0.15));
+
+// 바닥: 그림자만 받는 투명 평면
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({opacity: 0.4}));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// GLB는 브라우저가 캐시한다 → 매번 새로 받는다.
+new GLTFLoader().load('porsche_voxel.glb?t=' + Date.now(), (gltf) => {
+  const m = gltf.scene;
+  const box = new THREE.Box3().setFromObject(m);
+  const c = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  m.position.sub(new THREE.Vector3(c.x, box.min.y, c.z));      // 바닥 중심을 원점으로
+  m.traverse(o => {
+    if (!o.isMesh) return;
+    o.castShadow = true; o.receiveShadow = true;
+    for (const mat of (Array.isArray(o.material) ? o.material : [o.material])) {
+      if (!mat.isMeshStandardMaterial) continue;
+      mat.metalness = 0.05;        // glTF 기본 metallic=1 이면 환경광이 전부 반사돼 세탁됨
+      mat.roughness = 0.62;
+      mat.envMapIntensity = 0.55;
+      mat.needsUpdate = true;
+    }
+  });
+  scene.add(m);
+  window.__mesh = m;
+
+  // 모델 크기에 맞춰 카메라·조명·바닥 스케일. 결정론적 3/4 앵글.
+  // 거리는 바운딩 박스 8모서리를 카메라 공간에 투영해 구한다 — 어떤 비율이든 잘리지 않는 최소 거리.
+  const maxDim = Math.max(size.x, size.y, size.z);
+  const az = 32 * Math.PI / 180, el = 9 * Math.PI / 180;
+  const dir = new THREE.Vector3(Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az));  // 모델→카메라
+  const fwd = dir.clone().negate();
+  const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0));
+  if (right.lengthSq() < 1e-9) right.set(1, 0, 0);
+  right.normalize();
+  const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
+  const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)), tanH = tanV * camera.aspect;
+  const ctr = size.clone().multiplyScalar(0.5);
+  let dist = 0;
+  for (const x of [0, size.x]) for (const y of [0, size.y]) for (const z of [0, size.z]) {
+    const p = new THREE.Vector3(x, y, z).sub(ctr);
+    const d0 = p.dot(dir);
+    dist = Math.max(dist, d0 + Math.abs(p.dot(right)) * 1.12 / tanH,
+                         d0 + Math.abs(p.dot(up)) * 1.12 / tanV);
+  }
+  camera.position.copy(ctr).addScaledVector(dir, dist);
+  controls.minDistance = maxDim * 0.5; controls.maxDistance = maxDim * 8;
+  controls.target.copy(ctr);
+  controls.update();
+  key.position.set(maxDim * 1.2, maxDim * 2.0, maxDim * 0.9);
+  key.target.position.set(0, 0, 0); scene.add(key.target);
+  const sc = maxDim * 2.5;
+  Object.assign(key.shadow.camera, {left: -sc, right: sc, top: sc, bottom: -sc, near: 0.01, far: maxDim * 8});
+  key.shadow.camera.updateProjectionMatrix();
+  rim.position.set(-maxDim * 1.5, maxDim * 0.8, -maxDim * 1.2);
+  ground.scale.set(maxDim * 12, maxDim * 12, 1);
+  document.title = 'ready';
+}, undefined, (e) => { document.title = 'error: ' + e; });
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+</script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+FREE 1975 Porsche 911 (930) Turbo by lionsharp
+https://sketchfab.com/3d-models/free-1975-porsche-911-930-turbo-8568d9d14a994b9cae59499f0dbed21e
+License: CC Attribution — http://creativecommons.org/licenses/by/4.0/
+uid: 8568d9d14a994b9cae59499f0dbed21e  faces: 241265  format: glb

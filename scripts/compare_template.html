@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>loading</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@1.3.9/dist/web/static/pretendard.min.css">
+<style>
+  html,body{margin:0;background:#0b0d10}
+  #sheet{position:relative;overflow:hidden;--fs:28px;background-color:#0d1014;
+    background-image:radial-gradient(ellipse 62% 66% at 50% 50%,#39424f 0%,#242b34 52%,#151a20 88%,#11151a 100%);
+    background-repeat:repeat}
+  #sheet canvas{position:absolute;left:0;top:0;display:block}
+  .lbl{position:absolute;pointer-events:none;user-select:none;color:#e6ebf1;display:flex;flex-direction:column;gap:3px}
+  .h{align-items:center;justify-content:flex-end;padding-bottom:13px}
+  .g{align-items:flex-end;justify-content:center;padding-right:20px;text-align:right}
+  .c{align-items:flex-start;justify-content:flex-start;padding:18px 0 0 20px}
+  .t{font:var(--fw,600) var(--fs)/1.15 'Pretendard','Pretendard Variable','Noto Sans CJK KR',system-ui,sans-serif;
+     letter-spacing:-.01em;text-shadow:0 1px 3px #000b;white-space:nowrap}
+  .s{font:500 calc(var(--fs)*.66)/1.35 'Pretendard','Pretendard Variable','Noto Sans CJK KR',system-ui,sans-serif;
+     color:#93a0ae;text-shadow:0 1px 3px #000b;white-space:nowrap}
+  .vox .t{color:#7fd1ff}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="sheet"></div>
+<script type="module">
+// 원본 모델과 복셀을 같은 카메라·같은 조명·같은 재질 파라미터로 한 장에 그린다. compare.py 가 이 페이지를 찍는다.
+import * as THREE from 'three';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+
+const MODELS = __MODELS__, FIRST_JOB = __JOB__, DPR = __DPR__;
+const FOV = 30, MARGIN = 1.09, UP = new THREE.Vector3(0, 1, 0);
+const sheet = document.getElementById('sheet');
+
+const renderer = new THREE.WebGLRenderer({antialias: true, alpha: true, preserveDrawingBuffer: true});
+renderer.setPixelRatio(DPR);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.VSMShadowMap;                       // 부드러운 그림자 (viewer 와 같은 설정)
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+sheet.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.45;
+const key = new THREE.DirectionalLight(0xfff1dd, 1.9);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.bias = -0.0002;
+key.shadow.radius = 12;
+key.shadow.blurSamples = 24;
+scene.add(key, key.target);
+const rim = new THREE.DirectionalLight(0x9fb6ff, 0.6);
+scene.add(rim);
+scene.add(new THREE.AmbientLight(0x404850, 0.15));
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({opacity: 0.4}));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const roots = {}, boxes = {}, labels = [];
+const camCache = new Map();
+let JOB = null, W = 0, H = 0, PTS = null;
+const ctr = new THREE.Vector3();
+let maxDim = 1;
+
+// 감춘 오브젝트(받침 등)는 빼고 모델에 속한 메시만 쓴다 — Box3.setFromObject 은 visible 을 보지 않는다.
+// 로드 때(root 가 아직 보임) 모델 메시에 keep 표시를 해 둔다. 그 뒤는 칸마다 root.visible 을 끄고 켜므로
+// visible 로 거르면 안 된다 — 프레이밍 정점이 "직전 셀의 모델" 것만 들어가서 다른 행이 잘리는 버그가 있었다.
+function markKeep(root) {
+  root.updateMatrixWorld(true);
+  root.traverse(o => {
+    if (!o.isMesh || !o.visible) return;
+    for (let p = o.parent; p; p = p.parent) if (!p.visible) return;
+    o.userData.keep = true;
+  });
+}
+function eachKeptMesh(root, fn) {
+  root.updateMatrixWorld(true);
+  root.traverse(o => { if (o.isMesh && o.userData.keep) fn(o); });
+}
+function visibleBox(root) {
+  const b = new THREE.Box3();
+  eachKeptMesh(root, o => {
+    o.geometry.computeBoundingBox();
+    b.union(o.geometry.boundingBox.clone().applyMatrix4(o.matrixWorld));
+  });
+  return b;
+}
+
+// 'match': 원본 재질을 복셀과 같은 파라미터(비금속·무광)로 바꾼다. 색·법선·투명도는 그대로 → 차이는 형태와 색뿐.
+function matchMat(m) {
+  return new THREE.MeshStandardMaterial({
+    map: m.map || null, color: m.color ? m.color.clone() : new THREE.Color(1, 1, 1),
+    normalMap: m.normalMap || null, normalScale: m.normalScale ? m.normalScale.clone() : null,
+    vertexColors: !!m.vertexColors, transparent: !!m.transparent, opacity: m.opacity,
+    alphaTest: m.alphaTest, side: m.side,
+    roughness: 0.62, metalness: 0.05, envMapIntensity: 0.55,
+  });
+}
+
+async function loadModel(k, m) {
+  const gltf = await new GLTFLoader().loadAsync(m.url);
+  const root = gltf.scene;
+  if (m.hide && m.hide.length) root.traverse(o => { if (m.hide.includes(o.name)) o.visible = false; });
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    o.castShadow = o.receiveShadow = true;
+    const list = Array.isArray(o.material) ? o.material : [o.material];
+    const out = list.map(mat => {
+      if (m.kind === 'voxel') {
+        if (mat.isMeshStandardMaterial) Object.assign(mat, {metalness: 0.05, roughness: 0.62, envMapIntensity: 0.55});
+        return mat;
+      }
+      return (m.mat === 'match' && mat.isMeshStandardMaterial) ? matchMat(mat) : mat;
+    });
+    o.material = Array.isArray(o.material) ? out : out[0];
+  });
+  markKeep(root);
+  roots[k] = root; boxes[k] = visibleBox(root);
+  scene.add(root);
+}
+
+// 모델별로: 바닥 중심을 원점으로. 원본은 복셀화 때와 같은 배율로 맞춘다 — 복셀러는 --size-m 으로 최장축을 늘리거나 줄인다.
+const longest = b => Math.max(b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z);
+function place(k, m) {
+  const root = roots[k];
+  if (m.kind === 'orig' && m.align !== false) {
+    const ref = Object.keys(MODELS).find(x => MODELS[x].kind === 'voxel');
+    if (ref) root.scale.setScalar(longest(boxes[ref]) / longest(boxes[k]));
+  }
+  const b0 = visibleBox(root), c0 = b0.getCenter(new THREE.Vector3());
+  root.position.set(-c0.x, -b0.min.y, -c0.z);
+  boxes[k] = visibleBox(root);
+  root.visible = false;
+}
+
+// 칸마다 (모델, 각도). 기본: cols×rows — axis 'cols' 면 열=모델·행=각도, 아니면 열=각도·행=모델.
+// cells 를 주면 칸마다 모델을 직접 정하고 각도는 view 하나를 공유한다 (해상도 사다리).
+function normalize(job) {
+  const out = [];
+  if (job.cells) {
+    for (const x of job.cells) out.push({c: x.c, r: x.r, model: x.model, az: job.view.az, el: job.view.el});
+    return out;
+  }
+  job.rows.forEach((b, r) => job.cols.forEach((a, c) => {
+    const inCols = job.axis === 'cols';
+    out.push({c, r, model: inCols ? a.model : b.model, az: inCols ? b.az : a.az, el: inCols ? b.el : a.el});
+  }));
+  return out;
+}
+
+function cameraFor(x, cw, ch) {
+  const id = x.az + '|' + x.el;
+  let cam = camCache.get(id);
+  if (!cam) {
+    cam = new THREE.PerspectiveCamera(FOV, cw / ch, maxDim * 0.01, maxDim * 40);
+    const a = x.az * Math.PI / 180, e = x.el * Math.PI / 180;
+    const dir = new THREE.Vector3(Math.cos(e) * Math.sin(a), Math.sin(e), Math.cos(e) * Math.cos(a));   // 모델→카메라
+    const fwd = dir.clone().negate();
+    const right = new THREE.Vector3().crossVectors(fwd, UP);
+    if (right.lengthSq() < 1e-8) right.set(1, 0, 0); else right.normalize();
+    const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
+    const tanV = Math.tan(FOV * Math.PI / 360), tanH = tanV * cam.aspect;
+    let dist = 0;                                                       // 모든 정점이 다 들어오는 최소 거리 (상자 모서리보다 조임)
+    for (let i = 0; i < PTS.length; i += 3) {
+      const d0 = PTS[i] * dir.x + PTS[i + 1] * dir.y + PTS[i + 2] * dir.z;
+      const ar = Math.abs(PTS[i] * right.x + PTS[i + 1] * right.y + PTS[i + 2] * right.z);
+      const au = Math.abs(PTS[i] * up.x + PTS[i + 1] * up.y + PTS[i + 2] * up.z);
+      dist = Math.max(dist, d0 + ar * MARGIN / tanH, d0 + au * MARGIN / tanV);
+    }
+    cam.position.copy(ctr).addScaledVector(dir, dist);
+    cam.up.copy(up);
+    cam.lookAt(ctr);
+    cam.userData = {dir, right, up, dist};
+    camCache.set(id, cam);
+  }
+  // 조명은 카메라를 따라간다 → 어느 각도에서도 같은 명암
+  const u = cam.userData;
+  key.position.copy(cam.position).addScaledVector(u.up, u.dist * 0.35).addScaledVector(u.right, -u.dist * 0.25);
+  rim.position.copy(ctr).addScaledVector(u.dir, -maxDim * 1.6).addScaledVector(UP, maxDim * 0.9).addScaledVector(u.right, maxDim * 0.5);
+  return cam;
+}
+
+// 프레이밍용 점: 쓰는 모델 전부의 정점(ctr 기준). 너무 많으면 균일 간격 추려서 최대 12만 개.
+function collectPoints(used) {
+  const list = [];
+  let n = 0;
+  used.forEach(k => eachKeptMesh(roots[k], o => { list.push(o); n += o.geometry.attributes.position.count; }));
+  const step = Math.max(1, Math.ceil(n / 120000));
+  const out = new Float32Array(Math.ceil(n / step) * 3 + 3);
+  const v = new THREE.Vector3();
+  let i = 0;
+  for (const o of list) {
+    const a = o.geometry.attributes.position;
+    for (let j = 0; j < a.count; j += step) {
+      v.fromBufferAttribute(a, j).applyMatrix4(o.matrixWorld);
+      out[i++] = v.x - ctr.x; out[i++] = v.y - ctr.y; out[i++] = v.z - ctr.z;
+    }
+  }
+  return out.subarray(0, i);
+}
+
+function buildLabels() {
+  for (const el of labels) el.remove();
+  labels.length = 0;
+  const add = (cls, css, t, s, vox) => {
+    if (!t && !s) return;
+    const d = document.createElement('div');
+    d.className = 'lbl ' + cls + (vox ? ' vox' : '');
+    d.style.cssText = css;
+    d.innerHTML = '<div class="t"></div>' + (s ? [].concat(s).map(() => '<div class="s"></div>').join('') : '');
+    d.querySelector('.t').textContent = t || '';
+    [].concat(s || []).forEach((line, i) => { d.querySelectorAll('.s')[i].textContent = line; });
+    sheet.appendChild(d); labels.push(d);
+  };
+  const [cw, ch] = JOB.cell, g = JOB.gutter || 0, hd = JOB.header || 0;
+  const of = k => MODELS[k] || {};
+  if (hd) JOB.cols.forEach((c, i) => add('h', `left:${g + i * cw}px;top:0;width:${cw}px;height:${hd}px`,
+      c.label !== undefined ? c.label : of(c.model).label,
+      c.sub !== undefined ? c.sub : (of(c.model).sub1 !== undefined ? of(c.model).sub1 : of(c.model).sub), of(c.model).kind === 'voxel'));
+  if (g) JOB.rows.forEach((r, j) => add('g', `left:0;top:${hd + j * ch}px;width:${g}px;height:${ch}px`,
+      r.label !== undefined ? r.label : of(r.model).label, r.sub !== undefined ? r.sub : of(r.model).sub, of(r.model).kind === 'voxel'));
+  if (JOB.cellLabels) for (const x of JOB.cells)
+    add('c', `left:${g + x.c * cw}px;top:${hd + x.r * ch}px;width:${cw}px;height:${ch}px`, of(x.model).label, of(x.model).sub, of(x.model).kind === 'voxel');
+}
+
+function renderAll() {
+  const [cw, ch] = JOB.cell, g = JOB.gutter || 0, hd = JOB.header || 0;
+  const used = new Set(JOB.cells.map(x => x.model));                   // 모든 모델을 덮는 상자 → 두 행이 같은 카메라
+  const ub = new THREE.Box3();
+  used.forEach(k => ub.union(boxes[k]));
+  ub.getCenter(ctr);
+  PTS = collectPoints(used);
+  const sz = ub.getSize(new THREE.Vector3());
+  maxDim = Math.max(sz.x, sz.y, sz.z);
+  ground.scale.set(maxDim * 16, maxDim * 16, 1);
+  key.target.position.copy(ctr);
+  const sc = maxDim * 1.3;
+  Object.assign(key.shadow.camera, {left: -sc, right: sc, top: sc, bottom: -sc, near: maxDim * 0.01, far: maxDim * 14});
+  key.shadow.camera.updateProjectionMatrix();
+  renderer.setScissorTest(true);
+  for (const x of JOB.cells) {
+    const cam = cameraFor(x, cw, ch);
+    for (const k in roots) roots[k].visible = (k === x.model);
+    const vx = g + x.c * cw, vy = H - hd - x.r * ch - ch;
+    renderer.setViewport(vx, vy, cw, ch);
+    renderer.setScissor(vx, vy, cw, ch);
+    renderer.render(scene, cam);
+  }
+  renderer.setScissorTest(false);
+}
+
+async function setJob(job) {
+  JOB = Object.assign({}, job);
+  JOB.cells = normalize(job);
+  camCache.clear();
+  const [cw, ch] = JOB.cell;
+  W = (JOB.gutter || 0) + JOB.cols.length * cw;
+  H = (JOB.header || 0) + JOB.rows.length * ch;
+  sheet.style.width = W + 'px';
+  sheet.style.height = H + 'px';
+  sheet.style.setProperty('--fs', (JOB.fs || 28) + 'px');
+  sheet.style.backgroundSize = `${cw}px ${ch}px`;
+  sheet.style.backgroundPosition = `${JOB.gutter || 0}px ${JOB.header || 0}px`;
+  renderer.setSize(W, H);
+  buildLabels();
+  renderAll();
+  try { await document.fonts.load(`600 ${JOB.fs || 28}px Pretendard`); await document.fonts.ready; } catch (e) {}
+  return info();
+}
+
+function info() { return {W, H, cells: JOB.cells.length}; }
+
+window.__setJob = setJob;
+window.__info = info;
+// 턴테이블: 모든 칸의 방위각을 돌린다. 두 프레임을 기다렸다가 돌아오면 캡처에 안전하다.
+window.__renderFrame = async (az, el) => {
+  for (const x of JOB.cells) { x.az = az; if (el !== null && el !== undefined) x.el = el; }
+  camCache.clear();
+  renderAll();
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+};
+
+(async () => {
+  try {
+    await Promise.all(Object.entries(MODELS).map(([k, m]) => loadModel(k, m)));
+    for (const [k, m] of Object.entries(MODELS)) if (m.kind === 'voxel') place(k, m);      // 복셀 먼저 (원본의 기준 배율)
+    for (const [k, m] of Object.entries(MODELS)) if (m.kind !== 'voxel') place(k, m);
+    await setJob(FIRST_JOB);
+    document.title = 'ready';
+  } catch (e) {
+    console.error(e);
+    document.title = 'error: ' + ((e && (e.message || e.type)) || e);
+  }
+})();
+</script>
+</body>
+</html>
